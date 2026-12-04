@@ -864,6 +864,15 @@ impl eframe::App for KanonoApp {
         self.frame_count += 1;
         self.process_bg_messages();
 
+        // tray-icon on Linux runs on GTK; pump its pending events so tray menu
+        // clicks are delivered while eframe owns the main event loop.
+        #[cfg(target_os = "linux")]
+        if self.tray.is_some() {
+            while gtk::events_pending() {
+                gtk::main_iteration_do(false);
+            }
+        }
+
         let tray_action = self.tray.as_ref().and_then(TrayController::action);
         if let Some(action) = tray_action {
             match action {

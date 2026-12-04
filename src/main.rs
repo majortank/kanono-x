@@ -37,7 +37,36 @@ fn main() -> eframe::Result<()> {
         i += 1;
     }
 
+    #[cfg(target_os = "linux")]
+    let gtk_ready = match gtk::init() {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("GTK initialization failed: {error}");
+            false
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let gtk_ready = true;
+
+    let tray = if gtk_ready {
+        match TrayController::new() {
+            Ok(tray) => Some(tray),
+            Err(error) => {
+                eprintln!("Tray integration unavailable: {error}");
+                None
+            }
+        }
+    } else {
+        eprintln!("Tray integration unavailable: GTK could not be initialized");
+        None
+    };
+
+    // Without a tray there is no way to bring back a hidden window, so always
+    // show the window when tray integration is unavailable.
+    let start_hidden = start_hidden && tray.is_some();
+
     let mut viewport = egui::ViewportBuilder::default()
+        .with_app_id("kanono-x")
         .with_inner_size([1160.0, 780.0])
         .with_min_inner_size([800.0, 560.0])
         .with_title("Kanono X — Advanced Hi-Fi Audio Player & Foobar Engine")
@@ -56,13 +85,6 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
-    let tray = match TrayController::new() {
-        Ok(tray) => Some(tray),
-        Err(error) => {
-            eprintln!("Tray integration unavailable: {error}");
-            None
-        }
-    };
     eframe::run_native(
         "Kanono X",
         options,
