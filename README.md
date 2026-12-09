@@ -73,6 +73,22 @@ The application scans `~/Music` by default when it exists. Add additional folder
 
 ## Install Kanono X
 
+### From GitHub Releases
+
+Download the latest release from [GitHub Releases](https://github.com/majortank/kanono-x/releases/latest):
+
+- **Arch Linux / Omarchy** (if a `.pkg.tar.zst` asset is attached):
+  ```bash
+  sudo pacman -U kanono-x-*.pkg.tar.zst
+  ```
+- **Source archive** (`tar.gz` / `zip`):
+  Extract the archive, install the [requirements](#requirements) for your distro, and run:
+  ```bash
+  sudo ./install.sh
+  ```
+
+### From source (Git)
+
 Kanono X is a desktop music player and library manager. Install it using the
 method that matches your Linux distribution:
 
