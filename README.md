@@ -12,6 +12,8 @@
 ## Features
 
 - **Local playback** with play/pause, seeking, volume, mute, track navigation, and a 32-band visualizer.
+- **Queue management** with `+ Queue`, play next, reorder, shuffle, add random track, and clear.
+- **Metadata viewer & editor** (`🏷`) to inspect audio properties and edit title, artist, album, and track number.
 - **Foobar-style library navigation** with a hierarchical folder tree, breadcrumbs, expandable folders, and an include-subfolders toggle.
 - **Fast filtering and sorting** across title, artist, album, filename, and folder path.
 - **Library management** with folder navigation, search, sorting, play history, and duplicate protection.
@@ -19,7 +21,7 @@
 - **Organized downloads** stored as `Artist/Album/track.ext`; tracks without album metadata use `Artist/Singles` instead of an `Unknown Album` folder.
 - **Eight visual themes:** CRT Green, CRT Amber, CRT Cyber Cyan, Omarchy Emerald, Cyberpunk, Nord, Dracula, and Solarized.
 - **Legal discovery and streaming** through the public Audius API, with downloads gated by the artist's `is_downloadable` flag.
-- **Optional external providers** for additional music sources.
+- **Optional external providers** for additional music sources, with a download manager supporting progress bars, pause/continue, cancellation, and download history.
 - **Artist support links** extracted from Audius profiles and local audio tags and opened in the system browser.
 
 ### Supported audio formats
@@ -48,7 +50,7 @@ The library scanner recognizes MP3, WAV, FLAC, OGG, M4A, AAC, and Opus files. Ac
 
 ```bash
 sudo apt install build-essential pkg-config libasound2-dev
-sudo apt install libgtk-3-dev libappindicator3-dev libxdo-dev
+sudo apt install libgtk-3-dev libayatana-appindicator3-dev libxdo-dev
 sudo apt install ffmpeg  # optional provider dependency
 ```
 
