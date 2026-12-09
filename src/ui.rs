@@ -76,6 +76,7 @@ pub enum SidebarMode {
 pub enum BgTaskMsg {
     SearchComplete(Result<DiscoverResults, String>),
     DownloadComplete(Result<DownloadResult, String>),
+    DownloadJobComplete(usize, Result<DownloadResult, String>),
     DownloadBatchComplete(Vec<Result<DownloadResult, String>>),
     StreamComplete(Result<Track, String>),
     Scanned(Vec<Track>, Vec<PathBuf>, String),
@@ -84,6 +85,69 @@ pub enum BgTaskMsg {
 pub enum DiscoverResults {
     Audius(Vec<AudiusItem>),
     Provider(Vec<ProviderItem>),
+}
+
+#[derive(Clone, Debug)]
+pub struct MetadataEditorState {
+    pub track_id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub track_number: String,
+    pub file_path: Option<String>,
+    pub duration: f32,
+    pub bitrate: Option<u32>,
+    pub sample_rate: Option<u32>,
+    pub isrc: Option<String>,
+    pub musicbrainz_recording_id: Option<String>,
+}
+
+impl MetadataEditorState {
+    pub fn from_track(track: &Track) -> Self {
+        Self {
+            track_id: track.id.clone(),
+            title: track.title.clone(),
+            artist: track.artist.clone(),
+            album: track.album.clone(),
+            track_number: track
+                .track_number
+                .map(|n| n.to_string())
+                .unwrap_or_default(),
+            file_path: track.file_path.clone(),
+            duration: track.duration,
+            bitrate: track.bitrate,
+            sample_rate: track.sample_rate,
+            isrc: track.isrc.clone(),
+            musicbrainz_recording_id: track.musicbrainz_recording_id.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DownloadJobStatus {
+    Queued,
+    Downloading,
+    Paused,
+    Completed,
+    Reused,
+    Failed(String),
+}
+
+#[derive(Clone, Debug)]
+pub enum DownloadJobKind {
+    Audius(AudiusItem),
+    Provider(Provider, ProviderItem),
+}
+
+#[derive(Clone, Debug)]
+pub struct DownloadJob {
+    pub id: usize,
+    pub title: String,
+    pub artist: String,
+    pub provider_name: String,
+    pub status: DownloadJobStatus,
+    pub progress: f32,
+    pub kind: DownloadJobKind,
 }
 
 pub struct KanonoApp {
@@ -112,6 +176,10 @@ pub struct KanonoApp {
     pub sort_key: SortKey,
     pub sort_desc: bool,
     pub queue: Vec<Track>,
+    pub metadata_editor: Option<MetadataEditorState>,
+    pub download_queue: Vec<DownloadJob>,
+    pub download_paused: bool,
+    pub next_download_id: usize,
 
     pub scanning: usize,
     pub saved: crate::library::SavedLibrary,
@@ -223,6 +291,10 @@ impl KanonoApp {
             sort_key: SortKey::Added,
             sort_desc: false,
             queue: Vec::new(),
+            metadata_editor: None,
+            download_queue: Vec::new(),
+            download_paused: false,
+            next_download_id: 1,
 
             scanning: 0,
             saved: saved_folders,
@@ -656,17 +728,62 @@ impl KanonoApp {
                     .to_string();
             return;
         }
+        let job_id = self.next_download_id;
+        self.next_download_id += 1;
+        self.download_queue.push(DownloadJob {
+            id: job_id,
+            title: item.title.clone(),
+            artist: item.artist.clone(),
+            provider_name: "Audius".to_string(),
+            status: if self.download_paused {
+                DownloadJobStatus::Paused
+            } else {
+                DownloadJobStatus::Queued
+            },
+            progress: 0.0,
+            kind: DownloadJobKind::Audius(item.clone()),
+        });
+        self.show_toast(format!("Queued download: {}", item.title));
+        self.pump_download_queue();
+    }
+
+    pub fn pump_download_queue(&mut self) {
+        if self.download_paused || self.scanning > 0 {
+            return;
+        }
+        if self
+            .download_queue
+            .iter()
+            .any(|j| j.status == DownloadJobStatus::Downloading)
+        {
+            self.discover_is_downloading = true;
+            return;
+        }
+        let Some(job) = self
+            .download_queue
+            .iter_mut()
+            .find(|j| j.status == DownloadJobStatus::Queued)
+        else {
+            self.discover_is_downloading = false;
+            return;
+        };
+        job.status = DownloadJobStatus::Downloading;
+        job.progress = 0.25;
         self.discover_is_downloading = true;
         self.discover_status_message =
-            format!("Downloading '{}' to your music library...", item.title);
-        self.show_toast(format!("Downloading: {}", item.title));
-
+            format!("Downloading '{}' to your music library...", job.title);
+        let job_id = job.id;
+        let kind = job.kind.clone();
         let sender = self.bg_sender.clone();
         let library_dir = self.library_dir.clone();
-
         thread::spawn(move || {
-            let res = audius::download_to_library(&item, &library_dir);
-            let _ = sender.send(BgTaskMsg::DownloadComplete(res));
+            let res = match kind {
+                DownloadJobKind::Audius(item) => audius::download_to_library(&item, &library_dir),
+                DownloadJobKind::Provider(provider, item) => {
+                    providers::download(&provider, &item, &library_dir)
+                }
+            };
+            let _ = sender.send(BgTaskMsg::DownloadJobComplete(job_id, res));
         });
     }
 
@@ -703,16 +820,23 @@ impl KanonoApp {
                     .to_string();
             return;
         }
-        self.discover_is_downloading = true;
-        self.discover_status_message =
-            format!("Downloading '{}' to your music library...", item.title);
-        self.show_toast(format!("Downloading: {}", item.title));
-        let sender = self.bg_sender.clone();
-        let library_dir = self.library_dir.clone();
-        thread::spawn(move || {
-            let res = providers::download(&provider, &item, &library_dir);
-            let _ = sender.send(BgTaskMsg::DownloadComplete(res));
+        let job_id = self.next_download_id;
+        self.next_download_id += 1;
+        self.download_queue.push(DownloadJob {
+            id: job_id,
+            title: item.title.clone(),
+            artist: item.artist.clone(),
+            provider_name: provider.name.clone(),
+            status: if self.download_paused {
+                DownloadJobStatus::Paused
+            } else {
+                DownloadJobStatus::Queued
+            },
+            progress: 0.0,
+            kind: DownloadJobKind::Provider(provider, item.clone()),
         });
+        self.show_toast(format!("Queued download: {}", item.title));
+        self.pump_download_queue();
     }
 
     pub fn start_provider_batch_download(&mut self, provider: Provider, items: Vec<ProviderItem>) {
@@ -725,15 +849,32 @@ impl KanonoApp {
                     .to_string();
             return;
         }
-        self.discover_is_downloading = true;
-        self.discover_status_message =
-            format!("Checking {} tracks against your library...", items.len());
-        let sender = self.bg_sender.clone();
-        let library_dir = self.library_dir.clone();
-        thread::spawn(move || {
-            let results = providers::download_many(&provider, &items, &library_dir);
-            let _ = sender.send(BgTaskMsg::DownloadBatchComplete(results));
-        });
+        let mut added = 0;
+        for item in items {
+            if !item.downloadable {
+                continue;
+            }
+            let job_id = self.next_download_id;
+            self.next_download_id += 1;
+            self.download_queue.push(DownloadJob {
+                id: job_id,
+                title: item.title.clone(),
+                artist: item.artist.clone(),
+                provider_name: provider.name.clone(),
+                status: if self.download_paused {
+                    DownloadJobStatus::Paused
+                } else {
+                    DownloadJobStatus::Queued
+                },
+                progress: 0.0,
+                kind: DownloadJobKind::Provider(provider.clone(), item),
+            });
+            added += 1;
+        }
+        if added > 0 {
+            self.show_toast(format!("Queued {} downloads", added));
+            self.pump_download_queue();
+        }
     }
 
     pub fn process_bg_messages(&mut self) {
@@ -762,6 +903,32 @@ impl KanonoApp {
                             self.show_toast(format!("Search error: {}", e));
                         }
                     }
+                }
+                BgTaskMsg::DownloadJobComplete(job_id, res) => {
+                    match &res {
+                        Ok(result) => {
+                            if let Some(job) = self.download_queue.iter_mut().find(|j| j.id == job_id)
+                            {
+                                job.progress = 1.0;
+                                job.status = match result.disposition {
+                                    DownloadDisposition::Downloaded => DownloadJobStatus::Completed,
+                                    DownloadDisposition::Reused => DownloadJobStatus::Reused,
+                                };
+                            }
+                        }
+                        Err(e) => {
+                            if let Some(job) = self.download_queue.iter_mut().find(|j| j.id == job_id)
+                            {
+                                job.progress = 0.0;
+                                job.status = DownloadJobStatus::Failed(e.clone());
+                            }
+                        }
+                    }
+                    // Reuse existing DownloadComplete handling for DB/playlist/history/toast
+                    self.bg_sender
+                        .send(BgTaskMsg::DownloadComplete(res))
+                        .ok();
+                    self.pump_download_queue();
                 }
                 BgTaskMsg::DownloadComplete(res) => {
                     self.discover_is_downloading = false;
@@ -859,16 +1026,144 @@ impl KanonoApp {
     }
 }
 
+impl KanonoApp {
+    pub fn save_metadata_edit(&mut self) {
+        let Some(editor) = self.metadata_editor.clone() else {
+            return;
+        };
+        let parsed_track_num = editor.track_number.trim().parse::<u32>().ok();
+        let mut updated_track: Option<Track> = None;
+
+        for t in &mut self.playlist {
+            if t.id == editor.track_id {
+                t.title = editor.title.trim().to_string();
+                t.artist = editor.artist.trim().to_string();
+                t.album = editor.album.trim().to_string();
+                t.track_number = parsed_track_num;
+                updated_track = Some(t.clone());
+            }
+        }
+        for t in &mut self.queue {
+            if t.id == editor.track_id {
+                t.title = editor.title.trim().to_string();
+                t.artist = editor.artist.trim().to_string();
+                t.album = editor.album.trim().to_string();
+                t.track_number = parsed_track_num;
+            }
+        }
+        if let Some(t) = &mut self.audio.current_track {
+            if t.id == editor.track_id {
+                t.title = editor.title.trim().to_string();
+                t.artist = editor.artist.trim().to_string();
+                t.album = editor.album.trim().to_string();
+                t.track_number = parsed_track_num;
+            }
+        }
+        if let Some(t) = updated_track {
+            let _ = self.db.upsert_track(&t);
+            self.db_stats = self.db.get_stats();
+            self.rebuild_folder_tree();
+            self.show_toast(format!("Saved metadata for: {}", t.title));
+        }
+        self.metadata_editor = None;
+    }
+
+    pub fn render_metadata_editor_window(&mut self, ctx: &egui::Context) {
+        let Some(mut editor) = self.metadata_editor.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut save_clicked = false;
+        let mut cancel_clicked = false;
+
+        egui::Window::new("🏷 Track Metadata")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                egui::Grid::new("metadata_editor_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label("Title:");
+                        ui.add(egui::TextEdit::singleline(&mut editor.title).desired_width(280.0));
+                        ui.end_row();
+
+                        ui.label("Artist:");
+                        ui.add(egui::TextEdit::singleline(&mut editor.artist).desired_width(280.0));
+                        ui.end_row();
+
+                        ui.label("Album:");
+                        ui.add(egui::TextEdit::singleline(&mut editor.album).desired_width(280.0));
+                        ui.end_row();
+
+                        ui.label("Track #:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut editor.track_number).desired_width(80.0),
+                        );
+                        ui.end_row();
+                    });
+
+                ui.separator();
+                ui.label(format!(
+                    "Duration: {} | Bitrate: {} | Sample Rate: {}",
+                    crate::library::format_time(editor.duration),
+                    editor
+                        .bitrate
+                        .map(|b| format!("{} kbps", b))
+                        .unwrap_or_else(|| "—".to_string()),
+                    editor
+                        .sample_rate
+                        .map(|s| format!("{} Hz", s))
+                        .unwrap_or_else(|| "—".to_string()),
+                ));
+                if let Some(path) = &editor.file_path {
+                    ui.small(format!("File: {}", path));
+                }
+                if let Some(isrc) = &editor.isrc {
+                    ui.small(format!("ISRC: {}", isrc));
+                }
+                if let Some(mbid) = &editor.musicbrainz_recording_id {
+                    ui.small(format!("MusicBrainz ID: {}", mbid));
+                }
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("💾 Save").clicked() {
+                        save_clicked = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel_clicked = true;
+                    }
+                });
+            });
+
+        if save_clicked {
+            self.metadata_editor = Some(editor);
+            self.save_metadata_edit();
+        } else if cancel_clicked || !open {
+            self.metadata_editor = None;
+        } else {
+            self.metadata_editor = Some(editor);
+        }
+    }
+}
+
 impl eframe::App for KanonoApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frame_count += 1;
         self.process_bg_messages();
+        self.render_metadata_editor_window(ctx);
 
         // tray-icon on Linux runs on GTK; pump its pending events so tray menu
         // clicks are delivered while eframe owns the main event loop.
         #[cfg(target_os = "linux")]
         if self.tray.is_some() {
-            while gtk::events_pending() {
+            for _ in 0..32 {
+                if !gtk::events_pending() {
+                    break;
+                }
                 gtk::main_iteration_do(false);
             }
         }
@@ -980,9 +1275,9 @@ impl eframe::App for KanonoApp {
 
                     // Version Badge
                     let badge_text = if palette.is_crt {
-                        "[ADVANCED v2.0 // FOOBAR CRT]"
+                        "[ADVANCED v2.0 // CRT]"
                     } else {
-                        "[ADVANCED v2.0 // FOOBAR EDITION]"
+                        "[ADVANCED v2.0 // HI-FI EDITION]"
                     };
 
                     ui.label(
@@ -1518,36 +1813,97 @@ impl KanonoApp {
                 let mut q_play = None;
                 let mut q_move: Option<(usize, i32)> = None;
                 let mut q_clear = false;
+                let mut q_shuffle = false;
+                let mut q_add_random = false;
                 ui.horizontal(|ui| {
                     ui.heading("Up Next");
                     ui.label(format!("({} queued)", self.queue.len()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .add_enabled(!self.queue.is_empty(), egui::Button::new("🗑 Clear queue"))
+                            .add_enabled(!self.queue.is_empty(), egui::Button::new("🗑 Clear"))
+                            .on_hover_text("Clear queue")
                             .clicked()
                         {
                             q_clear = true;
+                        }
+                        if ui
+                            .add_enabled(self.queue.len() > 1, egui::Button::new("🔀 Shuffle"))
+                            .on_hover_text("Shuffle queued tracks")
+                            .clicked()
+                        {
+                            q_shuffle = true;
+                        }
+                        if ui
+                            .add_enabled(!self.playlist.is_empty(), egui::Button::new("🎲 +Random"))
+                            .on_hover_text("Add a random track from library to queue")
+                            .clicked()
+                        {
+                            q_add_random = true;
                         }
                     });
                 });
                 egui::ScrollArea::vertical()
                     .id_salt("np_queue")
-                    .max_height(140.0)
-                    .auto_shrink([false, true])
+                    .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        if let Some(t) = self.current_index.and_then(|i| self.playlist.get(i)) {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("▶").color(p.accent));
+                                ui.label(
+                                    RichText::new(shorten_end(
+                                        &format!("{} — {}", t.title, t.artist),
+                                        38,
+                                    ))
+                                    .strong(),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(t.duration_formatted())
+                                                .size(12.0)
+                                                .monospace()
+                                                .color(p.text_secondary),
+                                        );
+                                        ui.label(
+                                            RichText::new("Playing")
+                                                .size(11.0)
+                                                .color(p.accent),
+                                        );
+                                    },
+                                );
+                            });
+                            ui.separator();
+                        }
+
                         if self.queue.is_empty() {
+                            ui.add_space(6.0);
                             ui.label(
                                 RichText::new(
                                     "Queue is empty. Add songs with “＋ Queue” in the Library.",
                                 )
                                 .color(p.text_muted),
                             );
+                            ui.horizontal(|ui| {
+                                if ui.button("🎵 Browse Library").clicked() {
+                                    self.current_tab = ViewTab::Library;
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !self.playlist.is_empty(),
+                                        egui::Button::new("🎲 Add Random Track"),
+                                    )
+                                    .clicked()
+                                {
+                                    q_add_random = true;
+                                }
+                            });
                         }
                         let n = self.queue.len();
                         for (qi, t) in self.queue.iter().enumerate() {
                             ui.horizontal(|ui| {
                                 ui.label(format!("{}.", qi + 1));
-                                ui.label(shorten_end(&format!("{} — {}", t.title, t.artist), 38));
+                                ui.label(shorten_end(&format!("{} — {}", t.title, t.artist), 34));
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
@@ -1574,6 +1930,12 @@ impl KanonoApp {
                                         {
                                             q_play = Some(qi);
                                         }
+                                        ui.label(
+                                            RichText::new(t.duration_formatted())
+                                                .size(12.0)
+                                                .monospace()
+                                                .color(p.text_secondary),
+                                        );
                                     },
                                 );
                             });
@@ -1582,6 +1944,29 @@ impl KanonoApp {
                 if q_clear {
                     self.queue.clear();
                     self.show_toast("Queue cleared".to_string());
+                }
+                if q_shuffle && self.queue.len() > 1 {
+                    let mut seed = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos() as u64)
+                        .unwrap_or(self.frame_count as u64);
+                    for i in (1..self.queue.len()).rev() {
+                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        let j = (seed as usize) % (i + 1);
+                        self.queue.swap(i, j);
+                    }
+                    self.show_toast("Queue shuffled".to_string());
+                }
+                if q_add_random && !self.playlist.is_empty() {
+                    let seed = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos() as usize)
+                        .unwrap_or(self.frame_count as usize);
+                    let idx = seed % self.playlist.len();
+                    let t = self.playlist[idx].clone();
+                    let title = t.title.clone();
+                    self.queue.push(t);
+                    self.show_toast(format!("Added random track: {}", title));
                 }
                 if let Some(qi) = q_remove {
                     if qi < self.queue.len() {
@@ -1602,59 +1987,6 @@ impl KanonoApp {
                         }
                     }
                 }
-
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.heading("Library Playlist");
-                    ui.label(format!("({} songs)", self.playlist.len()));
-                });
-
-                // Scrollable list of active tracks
-                egui::ScrollArea::vertical()
-                    .id_salt("np_playlist")
-                    .max_height(240.0)
-                    .show(ui, |ui| {
-                        let mut play_target = None;
-                        let mut enqueue_target = None;
-                        for (i, t) in self.playlist.iter().enumerate() {
-                            let is_current = self.current_index == Some(i);
-                            ui.horizontal(|ui| {
-                                let prefix = if is_current { "▶ " } else { "  " };
-                                let label_text = shorten_end(
-                                    &format!("{}{}. {} - {}", prefix, i + 1, t.artist, t.title),
-                                    42,
-                                );
-                                let response = ui.selectable_label(is_current, label_text);
-                                if response.clicked() {
-                                    play_target = Some(i);
-                                }
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new(t.duration_formatted())
-                                                .size(12.0)
-                                                .monospace()
-                                                .color(p.text_secondary),
-                                        );
-                                        if ui
-                                            .small_button("＋")
-                                            .on_hover_text("Add to queue")
-                                            .clicked()
-                                        {
-                                            enqueue_target = Some(i);
-                                        }
-                                    },
-                                );
-                            });
-                        }
-                        if let Some(idx) = play_target {
-                            self.play_index(idx);
-                        }
-                        if let Some(idx) = enqueue_target {
-                            self.enqueue(idx, false);
-                        }
-                    });
             });
         });
     }
@@ -2117,6 +2449,7 @@ impl KanonoApp {
         let mut remove_index = None;
         let mut play_index = None;
         let mut queue_add: Option<(usize, bool)> = None;
+        let mut metadata_idx = None;
 
         if self.playlist.is_empty() {
             ui.add_space(40.0);
@@ -2231,12 +2564,19 @@ impl KanonoApp {
                                         {
                                             remove_index = Some(i);
                                         }
+                                        if ui
+                                            .small_button("🏷")
+                                            .on_hover_text("View / edit metadata")
+                                            .clicked()
+                                        {
+                                            metadata_idx = Some(i);
+                                        }
                                         if ui.small_button("⏭").on_hover_text("Play next").clicked()
                                         {
                                             queue_add = Some((i, true));
                                         }
                                         if ui
-                                            .small_button("＋")
+                                            .small_button("+ Queue")
                                             .on_hover_text("Add to queue")
                                             .clicked()
                                         {
@@ -2264,6 +2604,11 @@ impl KanonoApp {
 
         if let Some((i, front)) = queue_add {
             self.enqueue(i, front);
+        }
+        if let Some(i) = metadata_idx {
+            if let Some(t) = self.playlist.get(i) {
+                self.metadata_editor = Some(MetadataEditorState::from_track(t));
+            }
         }
         if let Some(idx) = play_index {
             self.play_index(idx);
@@ -2471,6 +2816,94 @@ impl KanonoApp {
                 ui.add(egui::Spinner::new());
             }
         });
+
+        if !self.download_queue.is_empty() || !self.downloaded_history.is_empty() {
+            ui.add_space(6.0);
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Downloads & History").strong());
+                    let pause_label = if self.download_paused {
+                        "▶ Continue Downloads"
+                    } else {
+                        "⏸ Pause Downloads"
+                    };
+                    if ui.button(pause_label).clicked() {
+                        self.download_paused = !self.download_paused;
+                        for job in &mut self.download_queue {
+                            if self.download_paused && job.status == DownloadJobStatus::Queued {
+                                job.status = DownloadJobStatus::Paused;
+                            } else if !self.download_paused
+                                && job.status == DownloadJobStatus::Paused
+                            {
+                                job.status = DownloadJobStatus::Queued;
+                            }
+                        }
+                        if !self.download_paused {
+                            self.pump_download_queue();
+                        }
+                    }
+                    if !self.download_queue.is_empty() && ui.button("Clear Finished").clicked() {
+                        self.download_queue.retain(|j| {
+                            matches!(
+                                j.status,
+                                DownloadJobStatus::Queued
+                                    | DownloadJobStatus::Downloading
+                                    | DownloadJobStatus::Paused
+                            )
+                        });
+                    }
+                });
+
+                let mut cancel_job_id = None;
+                for job in &self.download_queue {
+                    ui.horizontal(|ui| {
+                        let status_text = match &job.status {
+                            DownloadJobStatus::Queued => "Queued",
+                            DownloadJobStatus::Downloading => "Downloading...",
+                            DownloadJobStatus::Paused => "Paused",
+                            DownloadJobStatus::Completed => "Completed",
+                            DownloadJobStatus::Reused => "Reused",
+                            DownloadJobStatus::Failed(_) => "Failed",
+                        };
+                        ui.label(format!(
+                            "{} — {} [{}]",
+                            job.title, job.artist, job.provider_name
+                        ));
+                        ui.add(
+                            egui::ProgressBar::new(job.progress)
+                                .desired_width(120.0)
+                                .text(status_text),
+                        );
+                        if matches!(
+                            job.status,
+                            DownloadJobStatus::Queued | DownloadJobStatus::Paused
+                        ) && ui.small_button("✖").on_hover_text("Cancel").clicked()
+                        {
+                            cancel_job_id = Some(job.id);
+                        }
+                    });
+                }
+                if let Some(id) = cancel_job_id {
+                    self.download_queue.retain(|j| j.id != id);
+                }
+
+                if !self.downloaded_history.is_empty() {
+                    ui.collapsing(
+                        format!("Download History ({})", self.downloaded_history.len()),
+                        |ui| {
+                            for t in self.downloaded_history.iter().rev().take(20) {
+                                ui.horizontal(|ui| {
+                                    ui.label(format!("{} — {}", t.title, t.artist));
+                                    if let Some(path) = &t.file_path {
+                                        ui.small(path);
+                                    }
+                                });
+                            }
+                        },
+                    );
+                }
+            });
+        }
 
         ui.add_space(8.0);
         egui::ScrollArea::vertical().show(ui, |ui| {

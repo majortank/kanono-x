@@ -69,7 +69,7 @@ fn main() -> eframe::Result<()> {
         .with_app_id("kanono-x")
         .with_inner_size([1160.0, 780.0])
         .with_min_inner_size([800.0, 560.0])
-        .with_title("Kanono X — Advanced Hi-Fi Audio Player & Foobar Engine")
+        .with_title("Kanono X — Advanced Hi-Fi Audio Player")
         .with_visible(!start_hidden);
 
     if screenshot_path.is_some() {

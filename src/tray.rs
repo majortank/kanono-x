@@ -11,6 +11,7 @@ pub struct TrayController {
     previous: MenuItem,
     next: MenuItem,
     quit: MenuItem,
+    last_tooltip: std::cell::RefCell<String>,
 }
 
 pub enum TrayAction {
@@ -49,6 +50,7 @@ impl TrayController {
             previous,
             next,
             quit,
+            last_tooltip: std::cell::RefCell::new(String::from("Kanono X")),
         })
     }
 
@@ -76,7 +78,12 @@ pub fn update_tooltip(tray: &TrayController, audio: &AudioEngine) {
         .as_ref()
         .map(|track| track.title.as_str())
         .unwrap_or("Nothing playing");
-    let _ = tray._tray.set_tooltip(Some(&format!("Kanono X — {title}")));
+    let tooltip = format!("Kanono X — {title}");
+    let mut last = tray.last_tooltip.borrow_mut();
+    if *last != tooltip {
+        *last = tooltip.clone();
+        let _ = tray._tray.set_tooltip(Some(&tooltip));
+    }
 }
 
 fn tray_icon_rgba() -> Vec<u8> {

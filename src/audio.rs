@@ -229,3 +229,45 @@ impl AudioEngine {
         false
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_audio_engine_playback() {
+        let mut engine = AudioEngine::new();
+        println!("handle is_some: {}, player is_some: {}", engine._handle.is_some(), engine.player.is_some());
+        assert!(engine.player.is_some(), "AudioEngine failed to initialize audio output device");
+
+        let track = Track {
+            id: "1".to_string(),
+            title: "Cosmic Horizon".to_string(),
+            artist: "Demo".to_string(),
+            album: "Demo".to_string(),
+            duration: 0.0,
+            file_path: Some("demo_tracks/Cosmic Horizon.mp3".to_string()),
+            is_stream: false,
+            stream_url: None,
+            support_url: None,
+            track_number: None,
+            bitrate: None,
+            sample_rate: None,
+            musicbrainz_recording_id: None,
+            isrc: None,
+            fingerprint: None,
+        };
+
+        let res = engine.play_track(track);
+        println!("play_track result: {:?}", res);
+        assert!(res.is_ok(), "play_track failed: {:?}", res);
+
+        std::thread::sleep(Duration::from_millis(500));
+        let finished = engine.update();
+        println!(
+            "after 500ms: finished={}, is_playing={}, is_paused={}, current_pos={}, total_duration={}",
+            finished, engine.is_playing, engine.is_paused, engine.current_pos, engine.total_duration
+        );
+        assert!(engine.current_pos > 0.0, "Playback position did not advance! current_pos={}", engine.current_pos);
+    }
+}
