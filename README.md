@@ -75,17 +75,26 @@ The application scans `~/Music` by default when it exists. Add additional folder
 
 ### From GitHub Releases
 
-Download the latest release from [GitHub Releases](https://github.com/majortank/kanono-x/releases/latest):
+Download the latest **Source code (`.tar.gz`)** from [GitHub Releases](https://github.com/majortank/kanono-x/releases/latest), install the [requirements](#requirements) for your distro, and run:
 
-- **Arch Linux / Omarchy** (if a `.pkg.tar.zst` asset is attached):
-  ```bash
-  sudo pacman -U kanono-x-*.pkg.tar.zst
-  ```
-- **Source archive** (`tar.gz` / `zip`):
-  Extract the archive, install the [requirements](#requirements) for your distro, and run:
-  ```bash
-  sudo ./install.sh
-  ```
+```bash
+tar -xzf kanono-x-*.tar.gz
+cd kanono-x-*
+sudo ./install.sh
+```
+
+Or on Arch Linux / Omarchy, build and install the Arch package from the extracted folder:
+
+```bash
+cd packaging
+makepkg -fsi
+```
+
+If a `.pkg.tar.zst` asset is attached to a release, you can install it directly with:
+
+```bash
+sudo pacman -U kanono-x-*.pkg.tar.zst
+```
 
 ### From source (Git)
 
